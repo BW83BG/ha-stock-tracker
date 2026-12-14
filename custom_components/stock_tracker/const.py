@@ -49,7 +49,11 @@ PLAN_KEYS: Final = (
     CONF_PLAN_ACTIVE, CONF_PLAN_AMOUNT, CONF_PLAN_INTERVAL, CONF_PLAN_DAY,
     CONF_PLAN_START, CONF_PLAN_FEE_FIXED, CONF_PLAN_FEE_PERCENT, CONF_PLAN_FEE_INCLUDED,
 )
-HISTORY_MAX_AGE: Final = 3600  # seconds between history refreshes
+HISTORY_MAX_AGE: Final = 6 * 3600  # seconds between history refreshes (daily closes)
+# After a failed history/dividend request: wait RETRY_BASE, doubling per failure up to RETRY_MAX.
+SERIES_RETRY_BASE: Final = 30 * 60
+SERIES_RETRY_MAX: Final = 12 * 3600
+STORAGE_VERSION: Final = 1
 DIVIDEND_MAX_AGE: Final = 6 * 3600
 
 # Main entry options (global)

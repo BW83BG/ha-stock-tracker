@@ -12,6 +12,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -51,6 +52,9 @@ from .const import (
     DIVIDEND_MAX_AGE,
     DOMAIN,
     HISTORY_MAX_AGE,
+    SERIES_RETRY_BASE,
+    SERIES_RETRY_MAX,
+    STORAGE_VERSION,
     SUBENTRY_TYPE_STOCK,
     scan_interval,
 )
@@ -124,15 +128,36 @@ class StockData:
     plans: dict[str, PlanResult] = field(default_factory=dict)
     dividends: dict[str, DividendResult] = field(default_factory=dict)
     yields: dict[str, float | None] = field(default_factory=dict)
-    portfolio: PortfolioResult | None = None  # None if a position is incomplete
-    missing: list[str] = field(default_factory=list)
+    portfolio: PortfolioResult | None = None  # None if no position could be valued
+    missing: list[str] = field(default_factory=list)  # holdings left out of the portfolio
 
 
 @dataclass(slots=True)
 class _Cached:
     start: date
-    fetched: float
+    fetched: float  # wall clock (time.time), survives restarts
     data: History
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "start": self.start.isoformat(),
+            "fetched": self.fetched,
+            "data": [[d.isoformat(), v] for d, v in self.data],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> _Cached:
+        return cls(
+            start=date.fromisoformat(raw["start"]),
+            fetched=float(raw["fetched"]),
+            data=[(date.fromisoformat(d), float(v)) for d, v in raw["data"]],
+        )
+
+
+@dataclass(slots=True)
+class _Backoff:
+    failures: int
+    retry_at: float  # wall clock
 
 
 def fx_symbol(currency: str, target: str) -> str:
@@ -168,6 +193,24 @@ class StockCoordinator(DataUpdateCoordinator[StockData]):
             general_loss_pot=float(self.options[CONF_GENERAL_LOSS_POT]),
         )
         self._cache: dict[str, _Cached] = {}
+        self._backoff: dict[str, _Backoff] = {}
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.series"
+        )
+
+    async def async_load_cache(self) -> None:
+        """Restore cached series (history, dividends) from disk."""
+        raw = await self._store.async_load() or {}
+        for key, item in raw.items():
+            try:
+                self._cache[key] = _Cached.from_dict(item)
+            except (KeyError, TypeError, ValueError):
+                _LOGGER.debug("Ignoring broken cache entry %s", key)
+
+    def _save_cache(self) -> None:
+        self._store.async_delay_save(
+            lambda: {k: c.as_dict() for k, c in self._cache.items()}, 30
+        )
 
     @property
     def stocks(self) -> list[StockConfig]:
@@ -202,16 +245,35 @@ class StockCoordinator(DataUpdateCoordinator[StockData]):
     async def _cached(
         self, key: str, start: date, max_age: float, fetch
     ) -> History | None:
-        """Cache series (history, dividends) per key."""
+        """Cache series (history, dividends) per key.
+
+        On errors the last cached series is used and the request is not
+        repeated until a growing back-off has passed (protects against rate
+        limits such as onvista's HTTP 429).
+        """
         cached = self._cache.get(key)
-        if cached and cached.start <= start and time.monotonic() - cached.fetched < max_age:
-            return cached.data
+        usable = cached.data if cached and cached.start <= start else None
+        now = time.time()
+        if usable is not None and now - cached.fetched < max_age:
+            return usable
+        backoff = self._backoff.get(key)
+        if backoff and now < backoff.retry_at:
+            return usable
         try:
             data = await fetch()
         except StockApiError as err:
-            _LOGGER.warning("Daten für %s nicht abrufbar: %s", key, err)
-            return cached.data if cached and cached.start <= start else None
-        self._cache[key] = _Cached(start, time.monotonic(), data)
+            failures = backoff.failures + 1 if backoff else 1
+            wait = min(SERIES_RETRY_BASE * 2 ** (failures - 1), SERIES_RETRY_MAX)
+            self._backoff[key] = _Backoff(failures, now + wait)
+            _LOGGER.warning(
+                "Daten für %s nicht abrufbar (%s); nächster Versuch in %d min%s",
+                key, err, wait // 60,
+                ", nutze letzten Stand" if usable is not None else "",
+            )
+            return usable
+        self._backoff.pop(key, None)
+        self._cache[key] = _Cached(start, now, data)
+        self._save_cache()
         return data
 
     async def _history(self, inst: Instrument, start: date) -> History | None:
@@ -256,12 +318,16 @@ class StockCoordinator(DataUpdateCoordinator[StockData]):
         for stock in stocks:
             await self._evaluate_stock(stock, data, today)
 
-        holdings = [s for s in stocks if s.is_holding]
+        # Value what we can: a single position without data (e.g. missing
+        # price history for a savings plan) must not blank the whole portfolio.
+        # Left-out holdings are listed in `missing` (sensor attribute).
         data.portfolio = (
             evaluate_portfolio(list(data.positions.values()), self.tax)
-            if holdings and not data.missing
+            if data.positions
             else None
         )
+        if data.missing:
+            _LOGGER.debug("Depot ohne %s bewertet", ", ".join(data.missing))
         return data
 
     async def _fx_history(self, currency: str | None, start: date) -> History | None | bool:

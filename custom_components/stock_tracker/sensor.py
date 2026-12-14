@@ -447,11 +447,15 @@ class PortfolioSensor(_ValueSensor):
         if p is None:
             return None
         key = self.entity_description.key
+        attrs: dict[str, Any] = {}
         if key == "market_value":
-            return {"positions": len(p.positions), "sell_fees": p.sell_fees}
-        if key == "tax":
-            return {**_tax_attributes(p.tax), "scenario": "whole_portfolio"}
-        return None
+            attrs = {"positions": len(p.positions), "sell_fees": p.sell_fees}
+        elif key == "tax":
+            attrs = {**_tax_attributes(p.tax), "scenario": "whole_portfolio"}
+        missing = self.coordinator.data.missing if self.coordinator.data else []
+        if missing:
+            attrs["missing_positions"] = list(missing)
+        return attrs or None
 
 
 # --------------------------------------------------------------------------- #
