@@ -41,6 +41,10 @@ Die Suche läuft über beide Quellen:
   Yahoo nicht kennt. Jeder Handelsplatz (Xetra, Tradegate, LS Exchange, gettex, …) ist eine eigene
   Auswahl. Kein Marktstatus und keine automatischen Ausschüttungen; die trägst du manuell ein.
 
+Sperrt onvista die Kurshistorie (HTTP 429), die ein Sparplan braucht, wird sie ersatzweise von Yahoo
+geladen: gleiche ISIN, gleiche Währung, bevorzugt Xetra. Findet Yahoo die ISIN nicht, lässt sich der
+Ticker in `YAHOO_TICKERS` (`sources.py`) eintragen.
+
 Beide Schnittstellen sind inoffiziell und können sich ohne Ankündigung ändern.
 
 ## Erträge: ausschüttend oder thesaurierend
