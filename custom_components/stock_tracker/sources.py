@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
+import logging
 import re
 from typing import Any
 from urllib.parse import quote as urlquote
@@ -24,9 +25,18 @@ from .const import (
 )
 from .onvista import OnvistaClient
 
+_LOGGER = logging.getLogger(__name__)
+
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
 WKN_RE = re.compile(r"^[A-Z0-9]{6}$")
 MAX_ONVISTA_INSTRUMENTS = 3
+# A substitute history must cover the requested period (holidays, weekends).
+MAX_HISTORY_GAP = timedelta(days=10)
+# Yahoo tickers its ISIN search does not find (or finds only on a foreign venue).
+YAHOO_TICKERS = {
+    "IE00BDR55927": "AW1R.DE",  # UBS MSCI ACWI Socially Responsible hEUR acc
+    "IE00BYX2JD69": "2B7K.DE",  # iShares MSCI World SRI EUR acc
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +117,7 @@ class MarketData:
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self.yahoo = YahooClient(session)
         self.onvista = OnvistaClient(session)
+        self._yahoo_tickers: dict[tuple[str, str], str] = {}  # (ISIN, currency) -> ticker
 
     async def quote(self, inst: Instrument) -> StockQuote:
         if inst.source == SOURCE_ONVISTA:
@@ -116,13 +127,60 @@ class MarketData:
             )
         return await self.yahoo.async_get_quote(inst.symbol)
 
-    async def history(self, inst: Instrument, start: date) -> list[tuple[date, float]]:
-        if inst.source == SOURCE_ONVISTA:
-            assert inst.ov_type and inst.ov_id and inst.ov_notation
+    async def history(
+        self, inst: Instrument, start: date, currency: str | None = None
+    ) -> list[tuple[date, float]]:
+        """Daily closes since `start`.
+
+        If onvista fails (it rate-limits history requests), the closes of the
+        same ISIN in the same `currency` are taken from Yahoo instead.
+        """
+        if inst.source != SOURCE_ONVISTA:
+            return await self.yahoo.async_get_history(inst.symbol, start)
+        assert inst.ov_type and inst.ov_id and inst.ov_notation
+        try:
             return await self.onvista.async_get_history(
                 inst.ov_type, inst.ov_id, inst.ov_notation, start
             )
-        return await self.yahoo.async_get_history(inst.symbol, start)
+        except StockApiError as err:
+            if not inst.isin or not currency:
+                raise
+            try:
+                data = await self._yahoo_history(inst.isin, currency, start)
+            except StockApiError as yahoo_err:
+                _LOGGER.debug("Yahoo-Ersatz für %s: %s", inst.symbol, yahoo_err)
+                raise err from yahoo_err
+            _LOGGER.debug("Historie für %s von Yahoo (onvista: %s)", inst.symbol, err)
+            return data
+
+    async def _yahoo_history(
+        self, isin: str, currency: str, start: date
+    ) -> list[tuple[date, float]]:
+        """History of the first Yahoo listing with this ISIN, currency and period."""
+        key = (isin, currency)
+        if ticker := self._yahoo_tickers.get(key):
+            return await self.yahoo.async_get_history(ticker, start)
+        if known := YAHOO_TICKERS.get(isin):
+            tickers = [known]
+        else:
+            hits = [hit.symbol for hit in await self.yahoo.async_search(isin)]
+            tickers = sorted(hits, key=lambda t: not t.endswith(".DE"))  # Xetra first
+        for ticker in tickers:
+            try:
+                if (await self.yahoo.async_get_quote(ticker)).currency != currency:
+                    continue
+                data = await self.yahoo.async_get_history(ticker, start)
+            except SymbolNotFoundError:
+                continue
+            # An incomplete series would price early executions wrongly.
+            if (
+                data
+                and data[0][0] - start <= MAX_HISTORY_GAP
+                and date.today() - data[-1][0] <= MAX_HISTORY_GAP
+            ):
+                self._yahoo_tickers[key] = ticker
+                return data
+        raise SymbolNotFoundError(isin)
 
     async def dividends(self, inst: Instrument, start: date) -> list[tuple[date, float]]:
         if not inst.supports_dividends:

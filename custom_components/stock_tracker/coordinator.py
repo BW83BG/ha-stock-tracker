@@ -276,10 +276,12 @@ class StockCoordinator(DataUpdateCoordinator[StockData]):
         self._save_cache()
         return data
 
-    async def _history(self, inst: Instrument, start: date) -> History | None:
+    async def _history(
+        self, inst: Instrument, start: date, currency: str | None = None
+    ) -> History | None:
         return await self._cached(
             f"hist:{inst.symbol}", start, HISTORY_MAX_AGE,
-            lambda: self.market.history(inst, start),
+            lambda: self.market.history(inst, start, currency),
         )
 
     async def _dividend_events(self, inst: Instrument, start: date) -> History | None:
@@ -363,7 +365,9 @@ class StockCoordinator(DataUpdateCoordinator[StockData]):
             if stock.plan.start > today:
                 plan_result = evaluate_plan(stock.plan, [], None, today)
             else:
-                prices = await self._history(stock.instrument, stock.plan.start)
+                prices = await self._history(
+                    stock.instrument, stock.plan.start, quote.currency if quote else None
+                )
                 fx = await self._fx_history(currency, stock.plan.start)
                 if prices is None or fx is None:
                     data.missing.append(symbol)
